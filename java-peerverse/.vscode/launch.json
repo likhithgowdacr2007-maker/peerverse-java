@@ -1,0 +1,12 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "java",
+      "name": "Run PeerVerse (WebApp)",
+      "request": "launch",
+      "mainClass": "com.peerverse.WebApp",
+      "projectName": "peerverse-java"
+    }
+  ]
+}
