@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PeerVerse — Peer Learning &amp; Mentorship</title>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
   <style>
     :root {
       --bg: #f8fafc;
@@ -194,10 +196,16 @@
 
     <!-- Admin All Members -->
     <section id="sec-admin" class="hidden">
-      <div class="card" style="margin-bottom:18px;">
-        <h2 style="margin:0;">Registered Students Directory</h2>
-        <p class="meta" style="margin:4px 0 0;">View all registered students, emails, roles, skills, and LinkedIn or GitHub profiles.</p>
+      <div class="card between" style="margin-bottom:18px;">
+        <div>
+          <h2 style="margin:0;">Registered Students Directory</h2>
+          <p class="meta" style="margin:4px 0 0;">View all registered students, emails, roles, skills, and LinkedIn or GitHub profiles.</p>
+        </div>
+        <div class="row">
+          <button type="button" class="btn btn-primary" onclick="syncOldData()">Sync Saved Records</button>
+        </div>
       </div>
+      <p id="syncNotice" class="meta hidden" style="margin:-8px 0 12px; color:var(--ok); font-weight:600;"></p>
       <div class="card" style="overflow-x:auto;">
         <table>
           <thead>
@@ -224,10 +232,14 @@
         <button class="btn btn-ghost" onclick="closeModal('modalAuth')">Close</button>
       </div>
       <div class="row" style="margin-bottom:14px;">
-        <button class="btn btn-primary" onclick="setAuthMode('login')">Sign In</button>
-        <button class="btn btn-ghost" onclick="setAuthMode('register')">Register Student</button>
+        <button id="btnTabLogin" type="button" class="btn btn-primary" onclick="setAuthMode('login')">Sign In</button>
+        <button id="btnTabRegister" type="button" class="btn btn-ghost" onclick="setAuthMode('register')">Register Student</button>
       </div>
-      <p id="authErr" class="meta" style="color:var(--danger);"></p>
+      <button id="btnGoogleSignIn" type="button" class="btn btn-ghost" onclick="signInWithGoogle()" style="width:100%; justify-content:center; border:1px solid var(--border); margin-bottom:12px;">
+        Continue with Google
+      </button>
+      <p class="meta" style="text-align:center; margin:0 0 12px;">or use email &amp; password</p>
+      <p id="authErr" class="meta" style="color:var(--danger); margin:0 0 10px;"></p>
 
       <form id="formLogin" onsubmit="submitLogin(event)">
         <div class="field"><label>Email</label><input class="input" id="logEmail" type="email" required placeholder="student@example.com" /></div>
@@ -376,17 +388,107 @@
     function closeModal(id) { document.getElementById(id).classList.remove('open'); }
     function openAuthModal() { document.getElementById('authErr').textContent = ''; openModal('modalAuth'); }
     function setAuthMode(mode) {
+      document.getElementById('authErr').textContent = '';
       document.getElementById('formLogin').classList.toggle('hidden', mode !== 'login');
       document.getElementById('formRegister').classList.toggle('hidden', mode !== 'register');
+      document.getElementById('btnTabLogin').className = 'btn ' + (mode === 'login' ? 'btn-primary' : 'btn-ghost');
+      document.getElementById('btnTabRegister').className = 'btn ' + (mode === 'register' ? 'btn-primary' : 'btn-ghost');
       document.getElementById('authTitle').textContent = mode === 'login' ? 'Sign In to PeerVerse' : 'Register Student Account';
+    }
+
+    const FIREBASE_CONFIG = {
+      apiKey: "AIzaSyCJIn2eMkC-YPHiB0LRtKO7AY52wQhayuw",
+      authDomain: "composite-analog-t6t0w.firebaseapp.com",
+      projectId: "composite-analog-t6t0w",
+      appId: "1:222168520927:web:e35574046c13a9c2f2f16a"
+    };
+
+    function getFirebaseAuth() {
+      if (typeof firebase === 'undefined') {
+        throw new Error('Google Sign-In library failed to load. Check internet connection.');
+      }
+      if (!firebase.apps.length) {
+        firebase.initializeApp(FIREBASE_CONFIG);
+      }
+      return firebase.auth();
+    }
+
+    async function signInWithGoogle() {
+      const errEl = document.getElementById('authErr');
+      const btn = document.getElementById('btnGoogleSignIn');
+      errEl.textContent = '';
+      btn.disabled = true;
+      btn.textContent = 'Opening Google...';
+      try {
+        const auth = getFirebaseAuth();
+        const provider = new firebase.auth.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: 'select_account' });
+        const cred = await auth.signInWithPopup(provider);
+        const idToken = await cred.user.getIdToken(true);
+        const res = await api('/api/auth/google', 'POST', { idToken });
+        setUser(res.user);
+        closeModal('modalAuth');
+        go(pendingSessionId ? 'sessions' : (res.user.isAdmin ? 'admin' : 'skills'));
+        if (res.synced && res.user.isAdmin) {
+          showSyncNotice(res.synced);
+        }
+      } catch (err) {
+        if (err && err.code === 'auth/unauthorized-domain') {
+          errEl.textContent = 'Add ' + window.location.hostname + ' in Firebase Console > Authentication > Settings > Authorized domains to enable Google Sign-In here.';
+        } else if (err && err.code === 'auth/popup-closed-by-user') {
+          errEl.textContent = 'Google Sign-In popup was closed.';
+        } else {
+          errEl.textContent = (err && err.message) ? err.message : 'Google Sign-In failed.';
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Continue with Google';
+      }
+    }
+
+    async function syncOldData() {
+      const notice = document.getElementById('syncNotice');
+      notice.classList.remove('hidden');
+      notice.style.color = 'var(--muted)';
+      notice.textContent = 'Connecting with Google to restore saved records...';
+      try {
+        const auth = getFirebaseAuth();
+        let fbUser = auth.currentUser;
+        if (!fbUser) {
+          const provider = new firebase.auth.GoogleAuthProvider();
+          const cred = await auth.signInWithPopup(provider);
+          fbUser = cred.user;
+        }
+        const idToken = await fbUser.getIdToken(true);
+        const res = await api('/api/firebase/sync', 'POST', { idToken });
+        showSyncNotice(res.synced);
+        loadAdmin();
+      } catch (err) {
+        notice.style.color = 'var(--danger)';
+        notice.textContent = (err && err.code === 'auth/unauthorized-domain')
+          ? 'Add ' + window.location.hostname + ' in Firebase Console > Authentication > Settings > Authorized domains.'
+          : ((err && err.message) ? err.message : 'Could not sync saved records.');
+      }
+    }
+
+    function showSyncNotice(s) {
+      const notice = document.getElementById('syncNotice');
+      if (!notice || !s) return;
+      notice.classList.remove('hidden');
+      notice.style.color = 'var(--ok)';
+      notice.textContent = `Synced saved records: ${s.members || 0} members, ${s.requests || 0} skill requests, ${s.sessions || 0} sessions, ${s.doubts || 0} doubts, ${s.messages || 0} chat messages.`;
     }
 
     async function init() {
       document.getElementById('sDate').value = new Date().toISOString().slice(0, 10);
-      const res = await api('/api/me');
-      setUser(res.user);
+      try {
+        const res = await api('/api/me');
+        setUser(res.user);
+      } catch (_) {
+        setUser(null);
+      }
       if (pendingSessionId) {
-        if (res.user) {
+        if (currentUser) {
           go('sessions');
         } else {
           openAuthModal();
@@ -417,9 +519,10 @@
 
     async function submitLogin(e) {
       e.preventDefault();
+      document.getElementById('authErr').textContent = '';
       try {
         const res = await api('/api/login', 'POST', {
-          email: document.getElementById('logEmail').value,
+          email: document.getElementById('logEmail').value.trim(),
           password: document.getElementById('logPass').value
         });
         setUser(res.user);
@@ -430,16 +533,17 @@
 
     async function submitRegister(e) {
       e.preventDefault();
+      document.getElementById('authErr').textContent = '';
       try {
         const res = await api('/api/register', 'POST', {
-          name: document.getElementById('regName').value,
-          email: document.getElementById('regEmail').value,
+          name: document.getElementById('regName').value.trim(),
+          email: document.getElementById('regEmail').value.trim(),
           password: document.getElementById('regPass').value,
           role: document.getElementById('regRole').value,
-          skillsTeach: document.getElementById('regTeach').value,
-          skillsLearn: document.getElementById('regLearn').value,
-          linkedinUrl: document.getElementById('regLinkedin').value,
-          githubUrl: document.getElementById('regGithub').value
+          skillsTeach: document.getElementById('regTeach').value.trim(),
+          skillsLearn: document.getElementById('regLearn').value.trim(),
+          linkedinUrl: document.getElementById('regLinkedin').value.trim(),
+          githubUrl: document.getElementById('regGithub').value.trim()
         });
         setUser(res.user);
         closeModal('modalAuth');
@@ -448,7 +552,12 @@
     }
 
     async function logout() {
-      await api('/api/logout', 'POST');
+      try { await api('/api/logout', 'POST'); } catch (_) {}
+      try {
+        if (typeof firebase !== 'undefined' && firebase.apps.length) {
+          await firebase.auth().signOut();
+        }
+      } catch (_) {}
       setUser(null);
       go('overview');
     }

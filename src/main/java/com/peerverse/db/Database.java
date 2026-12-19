@@ -12,12 +12,10 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import org.mindrot.jbcrypt.BCrypt;
 
-/**
- * Encapsulation & DAO Layer:
- * Manages JDBC connections (H2 embedded or MySQL 8) and parameterized queries.
- */
+// JDBC database helper (H2 locally by default, or MySQL when DB_URL is set)
 public class Database {
     private final String jdbcUrl;
     private final String dbUser;
@@ -186,20 +184,51 @@ public class Database {
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
                 """);
+
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS auth_sessions (
+                    token VARCHAR(100) PRIMARY KEY,
+                    user_id INT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
+
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS sync_keys (
+                    sync_key VARCHAR(220) PRIMARY KEY,
+                    local_id INT DEFAULT 0,
+                    synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
         }
 
         seedDefaultAdmin();
     }
 
     private void seedDefaultAdmin() throws SQLException {
+        String envAdminPass = System.getenv("ADMIN_PASSWORD");
+        String adminPass = (envAdminPass != null && !envAdminPass.isBlank()) ? envAdminPass.trim() : "Admin@123";
         String checkSql = "SELECT id FROM users WHERE LOWER(email) = LOWER(?)";
+        Integer existingId = null;
         try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(checkSql)) {
             ps.setString(1, ADMIN_EMAIL);
             try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) return;
+                if (rs.next()) existingId = rs.getInt("id");
             }
         }
-        String hash = BCrypt.hashpw("Admin@123", BCrypt.gensalt(12));
+        if (existingId != null) {
+            if (envAdminPass != null && !envAdminPass.isBlank()) {
+                String hash = BCrypt.hashpw(adminPass, BCrypt.gensalt(12));
+                try (Connection conn = getConnection();
+                     PreparedStatement ps = conn.prepareStatement("UPDATE users SET password_hash = ? WHERE id = ?")) {
+                    ps.setString(1, hash);
+                    ps.setInt(2, existingId);
+                    ps.executeUpdate();
+                }
+            }
+            return;
+        }
+        String hash = BCrypt.hashpw(adminPass, BCrypt.gensalt(12));
         String insertSql = """
             INSERT INTO users (name, email, password_hash, role, branch, year_label, bio, verified_mentor)
             VALUES (?, ?, ?, 'admin', 'Administration', 'Platform Admin', 'Single PeerVerse Administrator', TRUE)
@@ -208,6 +237,38 @@ public class Database {
             ps.setString(1, "PeerVerse Admin");
             ps.setString(2, ADMIN_EMAIL);
             ps.setString(3, hash);
+            ps.executeUpdate();
+        }
+    }
+
+    // --- Persistent Login Sessions ---
+    public String createSessionToken(int userId) throws SQLException {
+        String token = UUID.randomUUID().toString();
+        String sql = "INSERT INTO auth_sessions (token, user_id) VALUES (?, ?)";
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, token);
+            ps.setInt(2, userId);
+            ps.executeUpdate();
+        }
+        return token;
+    }
+
+    public Integer getUserIdByToken(String token) throws SQLException {
+        if (token == null || token.isBlank()) return null;
+        String sql = "SELECT user_id FROM auth_sessions WHERE token = ?";
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, token.trim());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt("user_id") : null;
+            }
+        }
+    }
+
+    public void deleteSessionToken(String token) throws SQLException {
+        if (token == null || token.isBlank()) return;
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement("DELETE FROM auth_sessions WHERE token = ?")) {
+            ps.setString(1, token.trim());
             ps.executeUpdate();
         }
     }
@@ -230,10 +291,31 @@ public class Database {
         );
     }
 
-    public Member authenticate(String email, String password) throws SQLException {
+    public boolean userExists(String email) throws SQLException {
+        String sql = "SELECT id FROM users WHERE LOWER(email) = LOWER(?)";
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, safe(email).toLowerCase());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    public Member getMemberByEmail(String email) throws SQLException {
         String sql = "SELECT * FROM users WHERE LOWER(email) = LOWER(?)";
         try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, email.trim());
+            ps.setString(1, safe(email).toLowerCase());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? mapMember(rs) : null;
+            }
+        }
+    }
+
+    public Member authenticate(String email, String password) throws SQLException {
+        String cleanEmail = safe(email).toLowerCase();
+        String sql = "SELECT * FROM users WHERE LOWER(email) = LOWER(?)";
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, cleanEmail);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) return null;
                 String hash = rs.getString("password_hash");
@@ -243,16 +325,50 @@ public class Database {
         }
     }
 
+    public Member upsertGoogleMember(String name, String email) throws SQLException {
+        String cleanEmail = safe(email).toLowerCase();
+        Member existing = getMemberByEmail(cleanEmail);
+        if (existing != null) {
+            return existing;
+        }
+        String cleanName = safe(name).isEmpty() ? cleanEmail.split("@")[0] : safe(name);
+        String role = ADMIN_EMAIL.equalsIgnoreCase(cleanEmail) ? "admin" : "junior";
+        String randomHash = BCrypt.hashpw(UUID.randomUUID().toString(), BCrypt.gensalt(10));
+        String sql = """
+            INSERT INTO users (name, email, password_hash, role, branch, year_label, bio, verified_mentor)
+            VALUES (?, ?, ?, ?, 'Computer Science', 'Student', '', ?)
+            """;
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, cleanName);
+            ps.setString(2, cleanEmail);
+            ps.setString(3, randomHash);
+            ps.setString(4, role);
+            ps.setBoolean(5, "admin".equals(role));
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                if (keys.next()) {
+                    return getMemberById(keys.getInt(1));
+                }
+            }
+        }
+        return getMemberByEmail(cleanEmail);
+    }
+
     public Member registerMember(
             String name, String email, String password, String role,
             String branch, String yearLabel, String bio,
             String skillsTeach, String skillsLearn,
             String linkedinUrl, String githubUrl, String portfolioUrl) throws SQLException {
+        String cleanEmail = safe(email).toLowerCase();
         String cleanRole = "senior".equalsIgnoreCase(role) || "lecturer".equalsIgnoreCase(role)
                 ? role.toLowerCase()
                 : "junior";
-        if (ADMIN_EMAIL.equalsIgnoreCase(email.trim())) {
-            throw new SQLException("Administrator account is already reserved.");
+        if (ADMIN_EMAIL.equalsIgnoreCase(cleanEmail)) {
+            throw new SQLException("This email is the Administrator account. Please use Sign In or Continue with Google.");
+        }
+        if (userExists(cleanEmail)) {
+            throw new SQLException("This email is already registered. Please click Sign In instead.");
         }
         String hash = BCrypt.hashpw(password, BCrypt.gensalt(12));
         String sql = """
@@ -262,8 +378,8 @@ public class Database {
             """;
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-            ps.setString(1, name.trim());
-            ps.setString(2, email.trim().toLowerCase());
+            ps.setString(1, safe(name));
+            ps.setString(2, cleanEmail);
             ps.setString(3, hash);
             ps.setString(4, cleanRole);
             ps.setString(5, safe(branch));
@@ -282,6 +398,246 @@ public class Database {
             }
         }
         return null;
+    }
+
+    // --- Firebase Firestore Sync Import Helpers (Idempotent via sync_keys) ---
+    private int lookupSyncId(String syncKey) throws SQLException {
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement("SELECT local_id FROM sync_keys WHERE sync_key = ?")) {
+            ps.setString(1, syncKey);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt("local_id") : -1;
+            }
+        }
+    }
+
+    private void recordSyncKey(String syncKey, int localId) throws SQLException {
+        try (Connection conn = getConnection()) {
+            try (PreparedStatement upd = conn.prepareStatement(
+                    "UPDATE sync_keys SET local_id = ?, synced_at = CURRENT_TIMESTAMP WHERE sync_key = ?")) {
+                upd.setInt(1, localId);
+                upd.setString(2, syncKey);
+                if (upd.executeUpdate() > 0) return;
+            }
+            try (PreparedStatement ins = conn.prepareStatement(
+                    "INSERT INTO sync_keys (sync_key, local_id) VALUES (?, ?)")) {
+                ins.setString(1, syncKey);
+                ins.setInt(2, localId);
+                ins.executeUpdate();
+            }
+        }
+    }
+
+    public boolean upsertSyncedUser(String firebaseUid, String name, String email, String role) throws SQLException {
+        String cleanEmail = safe(email).toLowerCase();
+        if (cleanEmail.isEmpty()) return false;
+        Member existing = getMemberByEmail(cleanEmail);
+        if (existing != null) {
+            recordSyncKey("usr:" + firebaseUid, existing.getId());
+            return false;
+        }
+        String cleanRole = ADMIN_EMAIL.equalsIgnoreCase(cleanEmail)
+                ? "admin"
+                : ("senior".equalsIgnoreCase(role) || "lecturer".equalsIgnoreCase(role) ? role.toLowerCase() : "junior");
+        String hash = BCrypt.hashpw(UUID.randomUUID().toString(), BCrypt.gensalt(10));
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "INSERT INTO users (name, email, password_hash, role, verified_mentor) VALUES (?, ?, ?, ?, ?)",
+                     Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, safe(name).isEmpty() ? cleanEmail : safe(name));
+            ps.setString(2, cleanEmail);
+            ps.setString(3, hash);
+            ps.setString(4, cleanRole);
+            ps.setBoolean(5, "admin".equals(cleanRole));
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                if (keys.next()) {
+                    recordSyncKey("usr:" + firebaseUid, keys.getInt(1));
+                }
+            }
+        }
+        return true;
+    }
+
+    public boolean upsertSyncedProfile(
+            String firebaseUid, String name, String fallbackEmail, String role,
+            String branch, String yearLabel, String bio, String skillsTeach, String skillsLearn,
+            String linkedinUrl, String githubUrl, String portfolioUrl, boolean verifiedMentor) throws SQLException {
+        String cleanRole = "senior".equalsIgnoreCase(role) || "lecturer".equalsIgnoreCase(role)
+                ? role.toLowerCase()
+                : "junior";
+        int existingId = lookupSyncId("usr:" + firebaseUid);
+        if (existingId < 0) {
+            Member byEmail = getMemberByEmail(fallbackEmail);
+            if (byEmail != null) existingId = byEmail.getId();
+        }
+        if (existingId > 0) {
+            try (Connection conn = getConnection();
+                 PreparedStatement ps = conn.prepareStatement("""
+                     UPDATE users SET name = ?, branch = ?, year_label = ?, bio = ?,
+                         skills_teach = ?, skills_learn = ?, linkedin_url = ?, github_url = ?,
+                         portfolio_url = ?, verified_mentor = ?
+                     WHERE id = ? AND role <> 'admin'
+                     """)) {
+                ps.setString(1, safe(name));
+                ps.setString(2, safe(branch));
+                ps.setString(3, safe(yearLabel));
+                ps.setString(4, safe(bio));
+                ps.setString(5, safe(skillsTeach));
+                ps.setString(6, safe(skillsLearn));
+                ps.setString(7, sanitizeUrl(linkedinUrl));
+                ps.setString(8, sanitizeUrl(githubUrl));
+                ps.setString(9, sanitizeUrl(portfolioUrl));
+                ps.setBoolean(10, verifiedMentor);
+                ps.setInt(11, existingId);
+                ps.executeUpdate();
+            }
+            recordSyncKey("usr:" + firebaseUid, existingId);
+            return false;
+        }
+        String hash = BCrypt.hashpw(UUID.randomUUID().toString(), BCrypt.gensalt(10));
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                 INSERT INTO users (name, email, password_hash, role, branch, year_label, bio,
+                     skills_teach, skills_learn, linkedin_url, github_url, portfolio_url, verified_mentor)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 """, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, safe(name));
+            ps.setString(2, safe(fallbackEmail).toLowerCase());
+            ps.setString(3, hash);
+            ps.setString(4, cleanRole);
+            ps.setString(5, safe(branch));
+            ps.setString(6, safe(yearLabel));
+            ps.setString(7, safe(bio));
+            ps.setString(8, safe(skillsTeach));
+            ps.setString(9, safe(skillsLearn));
+            ps.setString(10, sanitizeUrl(linkedinUrl));
+            ps.setString(11, sanitizeUrl(githubUrl));
+            ps.setString(12, sanitizeUrl(portfolioUrl));
+            ps.setBoolean(13, verifiedMentor);
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                if (keys.next()) {
+                    recordSyncKey("usr:" + firebaseUid, keys.getInt(1));
+                }
+            }
+        }
+        return true;
+    }
+
+    private int resolveAuthorId(String firebaseUid, String name, String role) throws SQLException {
+        if (firebaseUid != null && !firebaseUid.isBlank()) {
+            int mapped = lookupSyncId("usr:" + firebaseUid);
+            if (mapped > 0) return mapped;
+            String email = firebaseUid + "@peerverse.member";
+            upsertSyncedProfile(firebaseUid, safe(name).isEmpty() ? "PeerVerse Student" : name,
+                    email, role, "Computer Science", "Student", "", "", "", "", "", "", false);
+            mapped = lookupSyncId("usr:" + firebaseUid);
+            if (mapped > 0) return mapped;
+        }
+        Member admin = getMemberByEmail(ADMIN_EMAIL);
+        return admin != null ? admin.getId() : 1;
+    }
+
+    public boolean importSyncedSkillRequest(
+            String syncKey, String authorUid, String authorName, String authorRole,
+            String reqType, String skill, String title, String desc, String url, String status) throws SQLException {
+        if (lookupSyncId(syncKey) >= 0) return false;
+        int authorId = resolveAuthorId(authorUid, authorName, authorRole);
+        String cleanType = "TEACH".equalsIgnoreCase(reqType) ? "TEACH" : "LEARN";
+        String cleanStatus = "matched".equalsIgnoreCase(status) || "closed".equalsIgnoreCase(status) ? status.toLowerCase() : "open";
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                 INSERT INTO skill_requests (author_id, request_type, skill, title, description, resource_url, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 """, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setInt(1, authorId);
+            ps.setString(2, cleanType);
+            ps.setString(3, safe(skill));
+            ps.setString(4, safe(title));
+            ps.setString(5, safe(desc));
+            ps.setString(6, sanitizeUrl(url));
+            ps.setString(7, cleanStatus);
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                recordSyncKey(syncKey, keys.next() ? keys.getInt(1) : 1);
+            }
+        }
+        return true;
+    }
+
+    public boolean importSyncedSession(
+            String syncKey, String hostUid, String hostName, String hostRole,
+            String title, String topic, String date, String time,
+            int maxSeats, int bookedCount, String meetingUrl, String desc) throws SQLException {
+        if (lookupSyncId(syncKey) >= 0) return false;
+        int hostId = resolveAuthorId(hostUid, hostName, hostRole);
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                 INSERT INTO sessions (host_id, title, topic, scheduled_date, start_time, max_seats, booked_count, meeting_url, description)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 """, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setInt(1, hostId);
+            ps.setString(2, safe(title));
+            ps.setString(3, safe(topic));
+            ps.setString(4, safe(date));
+            ps.setString(5, safe(time));
+            ps.setInt(6, Math.max(1, maxSeats));
+            ps.setInt(7, Math.max(0, Math.min(maxSeats, bookedCount)));
+            ps.setString(8, sanitizeUrl(meetingUrl));
+            ps.setString(9, safe(desc));
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                recordSyncKey(syncKey, keys.next() ? keys.getInt(1) : 1);
+            }
+        }
+        return true;
+    }
+
+    public boolean importSyncedDoubt(
+            String syncKey, String authorUid, String authorName, String authorRole,
+            String subject, String title, String body, String refUrl, String status) throws SQLException {
+        if (lookupSyncId(syncKey) >= 0) return false;
+        int authorId = resolveAuthorId(authorUid, authorName, authorRole);
+        String cleanStatus = "resolved".equalsIgnoreCase(status) ? "resolved" : "open";
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                 INSERT INTO doubts (author_id, subject, title, body, reference_url, status)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 """, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setInt(1, authorId);
+            ps.setString(2, safe(subject));
+            ps.setString(3, safe(title));
+            ps.setString(4, safe(body));
+            ps.setString(5, sanitizeUrl(refUrl));
+            ps.setString(6, cleanStatus);
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                recordSyncKey(syncKey, keys.next() ? keys.getInt(1) : 1);
+            }
+        }
+        return true;
+    }
+
+    public boolean importSyncedCommunityMessage(
+            String syncKey, String senderUid, String senderName, String senderRole,
+            String text, String refUrl) throws SQLException {
+        if (lookupSyncId(syncKey) >= 0) return false;
+        int senderId = resolveAuthorId(senderUid, senderName, senderRole);
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                 INSERT INTO community_messages (sender_id, text, reference_url)
+                 VALUES (?, ?, ?)
+                 """, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setInt(1, senderId);
+            ps.setString(2, safe(text));
+            ps.setString(3, sanitizeUrl(refUrl));
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                recordSyncKey(syncKey, keys.next() ? keys.getInt(1) : 1);
+            }
+        }
+        return true;
     }
 
     public Member getMemberById(int id) throws SQLException {

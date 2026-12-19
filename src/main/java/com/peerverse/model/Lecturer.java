@@ -1,6 +1,5 @@
 package com.peerverse.model;
 
-/** Inheritance & Polymorphism: Lecturer / Faculty subclass. */
 public class Lecturer extends Member {
     public Lecturer(
             int id, String name, String email, String branch, String yearLabel,

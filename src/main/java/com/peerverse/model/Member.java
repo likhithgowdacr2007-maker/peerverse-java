@@ -1,9 +1,6 @@
 package com.peerverse.model;
 
-/**
- * Abstraction & Encapsulation:
- * Abstract base class representing any PeerVerse participant.
- */
+// Base class for all PeerVerse users
 public abstract class Member {
     private int id;
     private String name;
@@ -48,7 +45,7 @@ public abstract class Member {
         this.verifiedMentor = verifiedMentor;
     }
 
-    /** Polymorphism: overridden by Junior, Senior, Lecturer, and Admin. */
+    // Role label shown in the UI
     public abstract String badge();
 
     public boolean canCreateRequestsAndMeetings() {

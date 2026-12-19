@@ -1,6 +1,5 @@
 package com.peerverse.model;
 
-/** Inheritance & Polymorphism: Junior student subclass. */
 public class Junior extends Member {
     public Junior(
             int id, String name, String email, String branch, String yearLabel,

@@ -1,10 +1,6 @@
 package com.peerverse.model;
 
-/**
- * Inheritance & Polymorphism:
- * Single Administrator oversees all members and moderates submissions;
- * only regular members create skill requests and add video meetings.
- */
+// Admin account: views all members and moderates posts
 public class Admin extends Member {
     public Admin(
             int id, String name, String email, String branch, String yearLabel,

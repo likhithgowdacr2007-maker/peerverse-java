@@ -2,6 +2,7 @@ package com.peerverse;
 
 import com.peerverse.db.Database;
 import com.peerverse.model.Member;
+import com.peerverse.util.FirebaseSyncService;
 import com.peerverse.util.JsonUtil;
 import com.peerverse.util.QrService;
 import com.sun.net.httpserver.HttpExchange;
@@ -15,8 +16,6 @@ import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 
 /**
@@ -24,7 +23,6 @@ import java.util.concurrent.Executors;
  */
 public class WebApp {
     private static final Database DB = new Database();
-    private static final Map<String, Integer> SESSIONS = new ConcurrentHashMap<>();
     private static byte[] INDEX_HTML = new byte[0];
 
     public static void main(String[] args) throws Exception {
@@ -60,6 +58,8 @@ public class WebApp {
         server.createContext("/api/me", WebApp::handleMe);
         server.createContext("/api/register", WebApp::handleRegister);
         server.createContext("/api/login", WebApp::handleLogin);
+        server.createContext("/api/auth/google", WebApp::handleGoogleAuth);
+        server.createContext("/api/firebase/sync", WebApp::handleFirebaseSync);
         server.createContext("/api/logout", WebApp::handleLogout);
         server.createContext("/api/profile", WebApp::handleProfile);
         server.createContext("/api/members", WebApp::handleMembers);
@@ -117,11 +117,19 @@ public class WebApp {
         }
         try {
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
-            String name = body.getOrDefault("name", "");
-            String email = body.getOrDefault("email", "");
+            String name = body.getOrDefault("name", "").trim();
+            String email = body.getOrDefault("email", "").trim().toLowerCase();
             String password = body.getOrDefault("password", "");
-            if (name.trim().length() < 2 || !email.contains("@") || password.length() < 4) {
-                sendError(ex, 400, "Valid name, email, and password (4+ chars) are required.");
+            if (name.length() < 2) {
+                sendError(ex, 400, "Please enter your full name (at least 2 letters).");
+                return;
+            }
+            if (!email.contains("@") || !email.contains(".")) {
+                sendError(ex, 400, "Please enter a valid email address.");
+                return;
+            }
+            if (password.length() < 4) {
+                sendError(ex, 400, "Password must be at least 4 characters.");
                 return;
             }
             Member m = DB.registerMember(
@@ -138,9 +146,7 @@ public class WebApp {
                     body.getOrDefault("githubUrl", ""),
                     body.getOrDefault("portfolioUrl", "")
             );
-            String token = UUID.randomUUID().toString();
-            SESSIONS.put(token, m.getId());
-            ex.getResponseHeaders().add("Set-Cookie", "pv_session=" + token + "; Path=/; HttpOnly; SameSite=Lax");
+            setSessionCookie(ex, DB.createSessionToken(m.getId()));
             sendJson(ex, 200, "{\"user\":" + DB.memberToJson(m, true) + "}");
         } catch (SQLException e) {
             sendError(ex, 400, e.getMessage());
@@ -154,24 +160,92 @@ public class WebApp {
         }
         try {
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
-            Member m = DB.authenticate(body.getOrDefault("email", ""), body.getOrDefault("password", ""));
-            if (m == null) {
-                sendError(ex, 401, "Invalid email or password.");
+            String email = body.getOrDefault("email", "").trim().toLowerCase();
+            String password = body.getOrDefault("password", "");
+            if (email.isEmpty() || password.isEmpty()) {
+                sendError(ex, 400, "Please enter both email and password.");
                 return;
             }
-            String token = UUID.randomUUID().toString();
-            SESSIONS.put(token, m.getId());
-            ex.getResponseHeaders().add("Set-Cookie", "pv_session=" + token + "; Path=/; HttpOnly; SameSite=Lax");
+            Member m = DB.authenticate(email, password);
+            if (m == null) {
+                if (!DB.userExists(email)) {
+                    sendError(ex, 401, "No account found for this email. Click 'Register Student' or 'Continue with Google'.");
+                } else {
+                    sendError(ex, 401, "Incorrect password for this account.");
+                }
+                return;
+            }
+            setSessionCookie(ex, DB.createSessionToken(m.getId()));
             sendJson(ex, 200, "{\"user\":" + DB.memberToJson(m, true) + "}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
         }
     }
 
+    private static void handleGoogleAuth(HttpExchange ex) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendError(ex, 405, "Method not allowed");
+            return;
+        }
+        try {
+            Map<String, String> body = JsonUtil.parseObject(readBody(ex));
+            String idToken = body.getOrDefault("idToken", "").trim();
+            FirebaseSyncService.VerifiedFirebaseUser fbUser = FirebaseSyncService.verifyIdToken(idToken);
+            if (fbUser == null) {
+                sendError(ex, 401, "Google sign-in token could not be verified.");
+                return;
+            }
+            Member m = DB.upsertGoogleMember(fbUser.displayName(), fbUser.email());
+            setSessionCookie(ex, DB.createSessionToken(m.getId()));
+
+            String syncJson = "{\"members\":0,\"requests\":0,\"sessions\":0,\"doubts\":0,\"messages\":0}";
+            try {
+                FirebaseSyncService.SyncResult sr =
+                        FirebaseSyncService.syncFromFirestore(DB, idToken, m.isAdmin());
+                syncJson = sr.toJson();
+            } catch (Exception ignored) {
+                // Login still succeeds even if Firestore sync encounters a network issue
+            }
+            sendJson(ex, 200, "{\"user\":" + DB.memberToJson(m, true) + ",\"synced\":" + syncJson + "}");
+        } catch (SQLException | InterruptedException e) {
+            sendError(ex, 500, e.getMessage());
+        }
+    }
+
+    private static void handleFirebaseSync(HttpExchange ex) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendError(ex, 405, "Method not allowed");
+            return;
+        }
+        try {
+            Member user = currentUser(ex);
+            if (user == null) {
+                sendError(ex, 401, "Sign in required.");
+                return;
+            }
+            Map<String, String> body = JsonUtil.parseObject(readBody(ex));
+            String idToken = body.getOrDefault("idToken", "").trim();
+            FirebaseSyncService.VerifiedFirebaseUser fbUser = FirebaseSyncService.verifyIdToken(idToken);
+            if (fbUser == null) {
+                sendError(ex, 401, "Please sign in with Google again to sync old records.");
+                return;
+            }
+            FirebaseSyncService.SyncResult sr =
+                    FirebaseSyncService.syncFromFirestore(DB, idToken, user.isAdmin());
+            sendJson(ex, 200, "{\"synced\":" + sr.toJson() + "}");
+        } catch (SQLException | InterruptedException e) {
+            sendError(ex, 500, e.getMessage());
+        }
+    }
+
     private static void handleLogout(HttpExchange ex) throws IOException {
         String token = extractCookie(ex, "pv_session");
-        if (token != null) SESSIONS.remove(token);
-        ex.getResponseHeaders().add("Set-Cookie", "pv_session=; Path=/; Max-Age=0; HttpOnly");
+        if (token != null) {
+            try {
+                DB.deleteSessionToken(token);
+            } catch (SQLException ignored) {}
+        }
+        ex.getResponseHeaders().add("Set-Cookie", "pv_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
         sendJson(ex, 200, "{\"ok\":true}");
     }
 
@@ -570,10 +644,18 @@ public class WebApp {
         }
     }
 
+    private static void setSessionCookie(HttpExchange ex, String token) {
+        String proto = ex.getRequestHeaders().getFirst("X-Forwarded-Proto");
+        boolean isHttps = proto != null && proto.toLowerCase().contains("https");
+        String cookie = "pv_session=" + token + "; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax"
+                + (isHttps ? "; Secure" : "");
+        ex.getResponseHeaders().add("Set-Cookie", cookie);
+    }
+
     private static Member currentUser(HttpExchange ex) throws SQLException {
         String token = extractCookie(ex, "pv_session");
         if (token == null) return null;
-        Integer uid = SESSIONS.get(token);
+        Integer uid = DB.getUserIdByToken(token);
         if (uid == null) return null;
         return DB.getMemberById(uid);
     }

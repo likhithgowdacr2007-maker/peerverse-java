@@ -1,6 +1,5 @@
 package com.peerverse.model;
 
-/** Inheritance & Polymorphism: Senior peer mentor subclass. */
 public class Senior extends Member {
     public Senior(
             int id, String name, String email, String branch, String yearLabel,
