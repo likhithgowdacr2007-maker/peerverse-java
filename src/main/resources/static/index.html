@@ -34,7 +34,9 @@
     .container { max-width: 1200px; margin: 0 auto; padding: 28px 20px 80px; }
     .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }
     .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+    .stat-num { font-size: 28px; font-weight: 700; margin: 6px 0 4px; color: var(--text); font-variant-numeric: tabular-nums; }
     .meta { font-size: 12px; color: var(--muted); }
     .input, select, textarea { width: 100%; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; font-family: inherit; background: #fff; }
     .field { margin-bottom: 12px; }
@@ -83,6 +85,29 @@
         <div class="row" style="margin-top: 20px;">
           <button class="btn btn-primary" onclick="currentUser ? go('skills') : openAuthModal()">Explore Skill Exchange</button>
           <button class="btn btn-ghost" onclick="openQrModal(window.location.origin, 'Share PeerVerse Link')">Share QR Code</button>
+        </div>
+      </div>
+
+      <div class="grid-4" style="margin-bottom: 20px;">
+        <div class="card" style="padding: 18px 20px;">
+          <p class="meta" style="margin:0; font-weight:600;">Registered Students</p>
+          <p class="stat-num" id="statMembers">0</p>
+          <p class="meta" style="margin:0;">Juniors · Seniors · Faculty</p>
+        </div>
+        <div class="card" style="padding: 18px 20px;">
+          <p class="meta" style="margin:0; font-weight:600;">Skill Requests</p>
+          <p class="stat-num" id="statRequests">0</p>
+          <p class="meta" style="margin:0;">LEARN &amp; TEACH board</p>
+        </div>
+        <div class="card" style="padding: 18px 20px;">
+          <p class="meta" style="margin:0; font-weight:600;">Doubts Posted</p>
+          <p class="stat-num" id="statDoubts">0</p>
+          <p class="meta" style="margin:0;">Q&amp;A with reference links</p>
+        </div>
+        <div class="card" style="padding: 18px 20px;">
+          <p class="meta" style="margin:0; font-weight:600;">Video Sessions</p>
+          <p class="stat-num" id="statSessions">0</p>
+          <p class="meta" style="margin:0;">Live rooms &amp; QR invites</p>
         </div>
       </div>
 
@@ -250,7 +275,7 @@
       <form id="formRegister" class="hidden" onsubmit="submitRegister(event)">
         <div class="field"><label>Full Name</label><input class="input" id="regName" required /></div>
         <div class="field"><label>Email</label><input class="input" id="regEmail" type="email" required /></div>
-        <div class="field"><label>Password (4+ chars)</label><input class="input" id="regPass" type="password" required minlength="4" /></div>
+        <div class="field"><label>Password (6+ chars)</label><input class="input" id="regPass" type="password" required minlength="6" /></div>
         <div class="field">
           <label>Student / Role</label>
           <select id="regRole">
@@ -377,6 +402,7 @@
     }
 
     function refreshSection(sec) {
+      if (sec === 'overview') { loadStats(); return; }
       if (!currentUser) return;
       if (sec === 'skills') loadSkills();
       if (sec === 'doubts') loadDoubtsAndChat();
@@ -425,9 +451,11 @@
         provider.setCustomParameters({ prompt: 'select_account' });
         const cred = await auth.signInWithPopup(provider);
         const idToken = await cred.user.getIdToken(true);
-        const res = await api('/api/auth/google', 'POST', { idToken });
+        const refreshToken = cred.user.refreshToken || '';
+        const res = await api('/api/auth/google', 'POST', { idToken, refreshToken });
         setUser(res.user);
         closeModal('modalAuth');
+        loadStats();
         go(pendingSessionId ? 'sessions' : (res.user.isAdmin ? 'admin' : 'skills'));
         if (res.synced && res.user.isAdmin) {
           showSyncNotice(res.synced);
@@ -460,7 +488,8 @@
           fbUser = cred.user;
         }
         const idToken = await fbUser.getIdToken(true);
-        const res = await api('/api/firebase/sync', 'POST', { idToken });
+        const refreshToken = fbUser.refreshToken || '';
+        const res = await api('/api/firebase/sync', 'POST', { idToken, refreshToken });
         showSyncNotice(res.synced);
         loadAdmin();
       } catch (err) {
@@ -471,16 +500,28 @@
       }
     }
 
+    async function loadStats() {
+      try {
+        const s = await api('/api/stats');
+        document.getElementById('statMembers').textContent = s.members ?? 0;
+        document.getElementById('statRequests').textContent = s.requests ?? 0;
+        document.getElementById('statDoubts').textContent = s.doubts ?? 0;
+        document.getElementById('statSessions').textContent = s.sessions ?? 0;
+      } catch (_) {}
+    }
+
     function showSyncNotice(s) {
       const notice = document.getElementById('syncNotice');
       if (!notice || !s) return;
       notice.classList.remove('hidden');
       notice.style.color = 'var(--ok)';
-      notice.textContent = `Synced saved records: ${s.members || 0} members, ${s.requests || 0} skill requests, ${s.sessions || 0} sessions, ${s.doubts || 0} doubts, ${s.messages || 0} chat messages.`;
+      notice.textContent = `Synced saved records: ${s.members || 0} members, ${s.requests || 0} skill requests, ${s.sessions || 0} sessions, ${s.doubts || 0} doubts, ${s.replies || 0} replies, ${s.messages || 0} chat messages.`;
+      loadStats();
     }
 
     async function init() {
       document.getElementById('sDate').value = new Date().toISOString().slice(0, 10);
+      loadStats();
       try {
         const res = await api('/api/me');
         setUser(res.user);
@@ -527,7 +568,9 @@
         });
         setUser(res.user);
         closeModal('modalAuth');
+        loadStats();
         go(pendingSessionId ? 'sessions' : (res.user.isAdmin ? 'admin' : 'skills'));
+        if (res.synced && res.user.isAdmin) showSyncNotice(res.synced);
       } catch (err) { document.getElementById('authErr').textContent = err.message; }
     }
 
@@ -547,7 +590,16 @@
         });
         setUser(res.user);
         closeModal('modalAuth');
+        loadStats();
         go(pendingSessionId ? 'sessions' : 'skills');
+        if (res.notice) {
+          const notice = document.getElementById('syncNotice');
+          if (notice) {
+            notice.classList.remove('hidden');
+            notice.style.color = 'var(--muted)';
+            notice.textContent = res.notice;
+          }
+        }
       } catch (err) { document.getElementById('authErr').textContent = err.message; }
     }
 

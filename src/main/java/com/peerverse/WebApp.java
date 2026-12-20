@@ -55,6 +55,7 @@ public class WebApp {
         server.setExecutor(Executors.newFixedThreadPool(16));
 
         server.createContext("/", WebApp::handleRoot);
+        server.createContext("/api/stats", WebApp::handleStats);
         server.createContext("/api/me", WebApp::handleMe);
         server.createContext("/api/register", WebApp::handleRegister);
         server.createContext("/api/login", WebApp::handleLogin);
@@ -97,6 +98,14 @@ public class WebApp {
         sendBytes(ex, 200, "text/html; charset=utf-8", INDEX_HTML);
     }
 
+    private static void handleStats(HttpExchange ex) throws IOException {
+        try {
+            sendJson(ex, 200, DB.getStatsJson());
+        } catch (SQLException e) {
+            sendError(ex, 500, e.getMessage());
+        }
+    }
+
     private static void handleMe(HttpExchange ex) throws IOException {
         try {
             Member user = currentUser(ex);
@@ -128,8 +137,14 @@ public class WebApp {
                 sendError(ex, 400, "Please enter a valid email address.");
                 return;
             }
-            if (password.length() < 4) {
-                sendError(ex, 400, "Password must be at least 4 characters.");
+            if (password.length() < 6) {
+                sendError(ex, 400, "Password must be at least 6 characters.");
+                return;
+            }
+            // Register in Firebase Auth so student accounts survive restarts
+            FirebaseSyncService.AuthResult fbReg = FirebaseSyncService.signUpWithEmail(email, password, name);
+            if (!fbReg.ok() && fbReg.errorMessage().contains("already registered")) {
+                sendError(ex, 409, fbReg.errorMessage());
                 return;
             }
             Member m = DB.registerMember(
@@ -146,8 +161,18 @@ public class WebApp {
                     body.getOrDefault("githubUrl", ""),
                     body.getOrDefault("portfolioUrl", "")
             );
-            setSessionCookie(ex, DB.createSessionToken(m.getId()));
-            sendJson(ex, 200, "{\"user\":" + DB.memberToJson(m, true) + "}");
+            String token = DB.createSessionToken(m.getId(), fbReg.uid(), fbReg.idToken(), fbReg.refreshToken());
+            setSessionCookie(ex, token);
+            if (fbReg.ok() && !fbReg.uid().isEmpty()) {
+                DB.recordSyncKey("usr:" + fbReg.uid(), m.getId());
+                try {
+                    FirebaseSyncService.syncFromFirestore(DB, fbReg.idToken(), m.isAdmin());
+                } catch (Exception ignored) {}
+            }
+            String emailWarn = (fbReg.ok() && !fbReg.emailVerified())
+                    ? "Verification email sent. Verify your email or use Continue with Google so posts stay backed up in the cloud."
+                    : "";
+            sendJson(ex, 200, "{\"user\":" + DB.memberToJson(m, true) + ",\"notice\":" + JsonUtil.str(emailWarn) + "}");
         } catch (SQLException e) {
             sendError(ex, 400, e.getMessage());
         }
@@ -167,6 +192,10 @@ public class WebApp {
                 return;
             }
             Member m = DB.authenticate(email, password);
+            FirebaseSyncService.AuthResult fbLogin = FirebaseSyncService.signInWithEmail(email, password);
+            if (m == null && fbLogin.ok()) {
+                m = DB.upsertGoogleMember(fbLogin.displayName(), fbLogin.email());
+            }
             if (m == null) {
                 if (!DB.userExists(email)) {
                     sendError(ex, 401, "No account found for this email. Click 'Register Student' or 'Continue with Google'.");
@@ -175,8 +204,26 @@ public class WebApp {
                 }
                 return;
             }
-            setSessionCookie(ex, DB.createSessionToken(m.getId()));
-            sendJson(ex, 200, "{\"user\":" + DB.memberToJson(m, true) + "}");
+            String fbUid = fbLogin.ok() ? fbLogin.uid() : "";
+            String fbIdToken = fbLogin.ok() ? fbLogin.idToken() : "";
+            String fbRefreshToken = fbLogin.ok() ? fbLogin.refreshToken() : "";
+            setSessionCookie(ex, DB.createSessionToken(m.getId(), fbUid, fbIdToken, fbRefreshToken));
+            String syncJson = "{\"members\":0,\"requests\":0,\"sessions\":0,\"doubts\":0,\"replies\":0,\"messages\":0}";
+            if (fbLogin.ok() && !fbUid.isEmpty()) {
+                DB.recordSyncKey("usr:" + fbUid, m.getId());
+                if (fbLogin.emailVerified()) {
+                    FirebaseSyncService.upsertUserDoc(fbIdToken, fbUid, m.getEmail(), m.getName(), m.getRole());
+                    if (!m.isAdmin()) {
+                        FirebaseSyncService.upsertProfileDoc(fbIdToken, fbUid, m.getName(), m.getRole(),
+                                m.getBranch(), m.getYearLabel(), m.getBio(), m.getSkillsTeach(),
+                                m.getSkillsLearn(), m.getLinkedinUrl(), m.getGithubUrl(), m.getPortfolioUrl());
+                    }
+                }
+                try {
+                    syncJson = FirebaseSyncService.syncFromFirestore(DB, fbIdToken, m.isAdmin()).toJson();
+                } catch (Exception ignored) {}
+            }
+            sendJson(ex, 200, "{\"user\":" + DB.memberToJson(m, true) + ",\"synced\":" + syncJson + "}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
         }
@@ -190,22 +237,31 @@ public class WebApp {
         try {
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
             String idToken = body.getOrDefault("idToken", "").trim();
+            String refreshToken = body.getOrDefault("refreshToken", "").trim();
             FirebaseSyncService.VerifiedFirebaseUser fbUser = FirebaseSyncService.verifyIdToken(idToken);
             if (fbUser == null) {
                 sendError(ex, 401, "Google sign-in token could not be verified.");
                 return;
             }
             Member m = DB.upsertGoogleMember(fbUser.displayName(), fbUser.email());
-            setSessionCookie(ex, DB.createSessionToken(m.getId()));
+            DB.recordSyncKey("usr:" + fbUser.uid(), m.getId());
+            setSessionCookie(ex, DB.createSessionToken(m.getId(), fbUser.uid(), idToken, refreshToken));
 
-            String syncJson = "{\"members\":0,\"requests\":0,\"sessions\":0,\"doubts\":0,\"messages\":0}";
+            if (fbUser.emailVerified()) {
+                FirebaseSyncService.upsertUserDoc(idToken, fbUser.uid(), m.getEmail(), m.getName(), m.getRole());
+                if (!m.isAdmin()) {
+                    FirebaseSyncService.upsertProfileDoc(idToken, fbUser.uid(), m.getName(), m.getRole(),
+                            m.getBranch(), m.getYearLabel(), m.getBio(), m.getSkillsTeach(),
+                            m.getSkillsLearn(), m.getLinkedinUrl(), m.getGithubUrl(), m.getPortfolioUrl());
+                }
+            }
+
+            String syncJson = "{\"members\":0,\"requests\":0,\"sessions\":0,\"doubts\":0,\"replies\":0,\"messages\":0}";
             try {
                 FirebaseSyncService.SyncResult sr =
                         FirebaseSyncService.syncFromFirestore(DB, idToken, m.isAdmin());
                 syncJson = sr.toJson();
-            } catch (Exception ignored) {
-                // Login still succeeds even if Firestore sync encounters a network issue
-            }
+            } catch (Exception ignored) {}
             sendJson(ex, 200, "{\"user\":" + DB.memberToJson(m, true) + ",\"synced\":" + syncJson + "}");
         } catch (SQLException | InterruptedException e) {
             sendError(ex, 500, e.getMessage());
@@ -218,20 +274,25 @@ public class WebApp {
             return;
         }
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
             String idToken = body.getOrDefault("idToken", "").trim();
+            String refreshToken = body.getOrDefault("refreshToken", "").trim();
+            if (idToken.isEmpty()) {
+                idToken = ensureFreshIdToken(ctx);
+            }
             FirebaseSyncService.VerifiedFirebaseUser fbUser = FirebaseSyncService.verifyIdToken(idToken);
             if (fbUser == null) {
-                sendError(ex, 401, "Please sign in with Google again to sync old records.");
+                sendError(ex, 401, "Please sign in with Google again to sync saved records.");
                 return;
             }
+            DB.updateSessionTokens(ctx.cookieToken(), idToken, refreshToken.isEmpty() ? ctx.info().fbRefreshToken() : refreshToken);
             FirebaseSyncService.SyncResult sr =
-                    FirebaseSyncService.syncFromFirestore(DB, idToken, user.isAdmin());
+                    FirebaseSyncService.syncFromFirestore(DB, idToken, ctx.user().isAdmin());
             sendJson(ex, 200, "{\"synced\":" + sr.toJson() + "}");
         } catch (SQLException | InterruptedException e) {
             sendError(ex, 500, e.getMessage());
@@ -245,17 +306,20 @@ public class WebApp {
                 DB.deleteSessionToken(token);
             } catch (SQLException ignored) {}
         }
-        ex.getResponseHeaders().add("Set-Cookie", "pv_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+        String proto = ex.getRequestHeaders().getFirst("X-Forwarded-Proto");
+        boolean isHttps = proto != null && proto.toLowerCase().contains("https");
+        ex.getResponseHeaders().add("Set-Cookie", "pv_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + (isHttps ? "; Secure" : ""));
         sendJson(ex, 200, "{\"ok\":true}");
     }
 
     private static void handleProfile(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
+            Member user = ctx.user();
             if (user.isAdmin()) {
                 sendError(ex, 403, "Admin profile is fixed.");
                 return;
@@ -275,6 +339,12 @@ public class WebApp {
                     body.getOrDefault("portfolioUrl", "")
             );
             Member updated = DB.getMemberById(user.getId());
+            String idToken = ensureFreshIdToken(ctx);
+            if (!idToken.isEmpty() && !ctx.info().fbUid().isEmpty()) {
+                FirebaseSyncService.upsertProfileDoc(idToken, ctx.info().fbUid(), updated.getName(), updated.getRole(),
+                        updated.getBranch(), updated.getYearLabel(), updated.getBio(), updated.getSkillsTeach(),
+                        updated.getSkillsLearn(), updated.getLinkedinUrl(), updated.getGithubUrl(), updated.getPortfolioUrl());
+            }
             sendJson(ex, 200, "{\"user\":" + DB.memberToJson(updated, true) + "}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
@@ -312,11 +382,12 @@ public class WebApp {
 
     private static void handleRequests(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
+            Member user = ctx.user();
             if ("GET".equalsIgnoreCase(ex.getRequestMethod())) {
                 sendJson(ex, 200, DB.listSkillRequestsJson());
                 return;
@@ -326,14 +397,18 @@ public class WebApp {
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
-            DB.createSkillRequest(
-                    user.getId(),
-                    body.getOrDefault("requestType", "LEARN"),
-                    body.getOrDefault("skill", ""),
-                    body.getOrDefault("title", ""),
-                    body.getOrDefault("description", ""),
-                    body.getOrDefault("resourceUrl", "")
-            );
+            String reqType = body.getOrDefault("requestType", "LEARN");
+            String skill = body.getOrDefault("skill", "");
+            String title = body.getOrDefault("title", "");
+            String desc = body.getOrDefault("description", "");
+            String resourceUrl = body.getOrDefault("resourceUrl", "");
+            int localId = DB.createSkillRequest(user.getId(), reqType, skill, title, desc, resourceUrl);
+            String idToken = ensureFreshIdToken(ctx);
+            if (localId > 0 && !idToken.isEmpty() && !ctx.info().fbUid().isEmpty()) {
+                String docId = FirebaseSyncService.createSkillRequestDoc(
+                        idToken, ctx.info().fbUid(), user.getName(), user.getRole(), reqType, skill, title, desc, resourceUrl);
+                if (docId != null) DB.recordSyncKey("req:" + docId, localId);
+            }
             sendJson(ex, 200, "{\"ok\":true}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
@@ -342,14 +417,21 @@ public class WebApp {
 
     private static void handleAcceptRequest(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null || !user.canCreateRequestsAndMeetings()) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null || !ctx.user().canCreateRequestsAndMeetings()) {
                 sendError(ex, 403, "Member account required.");
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
             int reqId = parseInt(body.get("id"), -1);
-            if (reqId > 0) DB.acceptSkillRequest(reqId, user.getId());
+            if (reqId > 0) {
+                DB.acceptSkillRequest(reqId, ctx.user().getId());
+                String docId = DB.lookupFirebaseId("req:", reqId);
+                String idToken = ensureFreshIdToken(ctx);
+                if (docId != null && !idToken.isEmpty() && !ctx.info().fbUid().isEmpty()) {
+                    FirebaseSyncService.matchSkillRequestDoc(idToken, docId, ctx.info().fbUid(), ctx.user().getName());
+                }
+            }
             sendJson(ex, 200, "{\"ok\":true}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
@@ -358,14 +440,21 @@ public class WebApp {
 
     private static void handleDeleteRequest(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
             int reqId = parseInt(body.get("id"), -1);
-            if (reqId > 0) DB.deleteSkillRequest(reqId, user.getId(), user.isAdmin());
+            if (reqId > 0) {
+                String docId = DB.lookupFirebaseId("req:", reqId);
+                DB.deleteSkillRequest(reqId, ctx.user().getId(), ctx.user().isAdmin());
+                String idToken = ensureFreshIdToken(ctx);
+                if (docId != null && !idToken.isEmpty()) {
+                    FirebaseSyncService.deleteDoc(idToken, "skillRequests", docId);
+                }
+            }
             sendJson(ex, 200, "{\"ok\":true}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
@@ -374,11 +463,12 @@ public class WebApp {
 
     private static void handleSessions(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
+            Member user = ctx.user();
             if ("GET".equalsIgnoreCase(ex.getRequestMethod())) {
                 sendJson(ex, 200, DB.listSessionsJson(user.getId()));
                 return;
@@ -388,16 +478,21 @@ public class WebApp {
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
-            DB.createSession(
-                    user.getId(),
-                    body.getOrDefault("title", ""),
-                    body.getOrDefault("topic", ""),
-                    body.getOrDefault("scheduledDate", ""),
-                    body.getOrDefault("startTime", ""),
-                    parseInt(body.get("maxSeats"), 20),
-                    body.getOrDefault("meetingUrl", ""),
-                    body.getOrDefault("description", "")
-            );
+            String title = body.getOrDefault("title", "");
+            String topic = body.getOrDefault("topic", "");
+            String date = body.getOrDefault("scheduledDate", "");
+            String time = body.getOrDefault("startTime", "");
+            int maxSeats = parseInt(body.get("maxSeats"), 20);
+            String meetingUrl = body.getOrDefault("meetingUrl", "");
+            String desc = body.getOrDefault("description", "");
+            int localId = DB.createSession(user.getId(), title, topic, date, time, maxSeats, meetingUrl, desc);
+            String idToken = ensureFreshIdToken(ctx);
+            if (localId > 0 && !idToken.isEmpty() && !ctx.info().fbUid().isEmpty()) {
+                String docId = FirebaseSyncService.createSessionDoc(
+                        idToken, ctx.info().fbUid(), user.getName(), user.getRole(),
+                        title, topic, date, time, maxSeats, meetingUrl, desc);
+                if (docId != null) DB.recordSyncKey("ses:" + docId, localId);
+            }
             sendJson(ex, 200, "{\"ok\":true}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
@@ -406,17 +501,22 @@ public class WebApp {
 
     private static void handleBookSession(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
             int sessionId = parseInt(body.get("id"), -1);
-            int slot = DB.bookSeat(sessionId, user.getId());
+            int slot = DB.bookSeat(sessionId, ctx.user().getId());
             if (slot < 0) {
                 sendError(ex, 400, "Session is full or unavailable.");
                 return;
+            }
+            String docId = DB.lookupFirebaseId("ses:", sessionId);
+            String idToken = ensureFreshIdToken(ctx);
+            if (docId != null && !idToken.isEmpty() && !ctx.info().fbUid().isEmpty()) {
+                FirebaseSyncService.bookSeatDocAtomic(idToken, docId, ctx.info().fbUid(), ctx.user().getName(), slot);
             }
             sendJson(ex, 200, "{\"slotNumber\":" + slot + "}");
         } catch (SQLException e) {
@@ -426,14 +526,21 @@ public class WebApp {
 
     private static void handleDeleteSession(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
             int sessionId = parseInt(body.get("id"), -1);
-            if (sessionId > 0) DB.deleteSession(sessionId, user.getId(), user.isAdmin());
+            if (sessionId > 0) {
+                String docId = DB.lookupFirebaseId("ses:", sessionId);
+                DB.deleteSession(sessionId, ctx.user().getId(), ctx.user().isAdmin());
+                String idToken = ensureFreshIdToken(ctx);
+                if (docId != null && !idToken.isEmpty()) {
+                    FirebaseSyncService.deleteDoc(idToken, "sessions", docId);
+                }
+            }
             sendJson(ex, 200, "{\"ok\":true}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
@@ -442,23 +549,28 @@ public class WebApp {
 
     private static void handleDoubts(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
+            Member user = ctx.user();
             if ("GET".equalsIgnoreCase(ex.getRequestMethod())) {
                 sendJson(ex, 200, DB.listDoubtsJson());
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
-            DB.createDoubt(
-                    user.getId(),
-                    body.getOrDefault("subject", ""),
-                    body.getOrDefault("title", ""),
-                    body.getOrDefault("body", ""),
-                    body.getOrDefault("referenceUrl", "")
-            );
+            String subject = body.getOrDefault("subject", "");
+            String title = body.getOrDefault("title", "");
+            String details = body.getOrDefault("body", "");
+            String refUrl = body.getOrDefault("referenceUrl", "");
+            int localId = DB.createDoubt(user.getId(), subject, title, details, refUrl);
+            String idToken = ensureFreshIdToken(ctx);
+            if (localId > 0 && !idToken.isEmpty() && !ctx.info().fbUid().isEmpty()) {
+                String docId = FirebaseSyncService.createDoubtDoc(
+                        idToken, ctx.info().fbUid(), user.getName(), user.getRole(), subject, title, details, refUrl);
+                if (docId != null) DB.recordSyncKey("dbt:" + docId, localId);
+            }
             sendJson(ex, 200, "{\"ok\":true}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
@@ -467,11 +579,12 @@ public class WebApp {
 
     private static void handleReplies(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
+            Member user = ctx.user();
             if ("GET".equalsIgnoreCase(ex.getRequestMethod())) {
                 int doubtId = parseInt(parseQuery(ex).get("doubtId"), -1);
                 sendJson(ex, 200, doubtId > 0 ? DB.listRepliesJson(doubtId) : "[]");
@@ -479,13 +592,17 @@ public class WebApp {
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
             int doubtId = parseInt(body.get("doubtId"), -1);
-            DB.addReply(
-                    doubtId,
-                    user.getId(),
-                    body.getOrDefault("body", ""),
-                    body.getOrDefault("referenceUrl", ""),
-                    body.getOrDefault("referenceLabel", "External Reference")
-            );
+            String repBody = body.getOrDefault("body", "");
+            String refUrl = body.getOrDefault("referenceUrl", "");
+            String refLabel = body.getOrDefault("referenceLabel", "External Reference");
+            int localReplyId = DB.addReply(doubtId, user.getId(), repBody, refUrl, refLabel);
+            String doubtDocId = DB.lookupFirebaseId("dbt:", doubtId);
+            String idToken = ensureFreshIdToken(ctx);
+            if (localReplyId > 0 && doubtDocId != null && !idToken.isEmpty() && !ctx.info().fbUid().isEmpty()) {
+                String repDocId = FirebaseSyncService.createReplyDocAtomic(
+                        idToken, doubtDocId, ctx.info().fbUid(), user.getName(), user.getRole(), repBody, refUrl, refLabel);
+                if (repDocId != null) DB.recordSyncKey("rep:" + repDocId, localReplyId);
+            }
             sendJson(ex, 200, "{\"ok\":true}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
@@ -494,18 +611,21 @@ public class WebApp {
 
     private static void handleAcceptReply(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
-            DB.acceptReply(
-                    parseInt(body.get("doubtId"), -1),
-                    parseInt(body.get("replyId"), -1),
-                    user.getId(),
-                    user.isAdmin()
-            );
+            int doubtId = parseInt(body.get("doubtId"), -1);
+            int replyId = parseInt(body.get("replyId"), -1);
+            DB.acceptReply(doubtId, replyId, ctx.user().getId(), ctx.user().isAdmin());
+            String doubtDocId = DB.lookupFirebaseId("dbt:", doubtId);
+            String replyDocId = DB.lookupFirebaseId("rep:", replyId);
+            String idToken = ensureFreshIdToken(ctx);
+            if (doubtDocId != null && replyDocId != null && !idToken.isEmpty()) {
+                FirebaseSyncService.acceptReplyDocs(idToken, doubtDocId, replyDocId);
+            }
             sendJson(ex, 200, "{\"ok\":true}");
         } catch (SQLException e) {
             sendError(ex, 500, e.getMessage());
@@ -514,19 +634,27 @@ public class WebApp {
 
     private static void handleChat(HttpExchange ex) throws IOException {
         try {
-            Member user = currentUser(ex);
-            if (user == null) {
+            SessionCtx ctx = currentSession(ex);
+            if (ctx == null) {
                 sendError(ex, 401, "Sign in required.");
                 return;
             }
+            Member user = ctx.user();
             if ("GET".equalsIgnoreCase(ex.getRequestMethod())) {
                 sendJson(ex, 200, DB.listCommunityMessagesJson());
                 return;
             }
             Map<String, String> body = JsonUtil.parseObject(readBody(ex));
             String text = body.getOrDefault("text", "").trim();
+            String refUrl = body.getOrDefault("referenceUrl", "");
             if (!text.isEmpty()) {
-                DB.addCommunityMessage(user.getId(), text, body.getOrDefault("referenceUrl", ""));
+                int localId = DB.addCommunityMessage(user.getId(), text, refUrl);
+                String idToken = ensureFreshIdToken(ctx);
+                if (localId > 0 && !idToken.isEmpty() && !ctx.info().fbUid().isEmpty()) {
+                    String docId = FirebaseSyncService.createCommunityMessageDoc(
+                            idToken, ctx.info().fbUid(), user.getName(), user.getRole(), text, refUrl);
+                    if (docId != null) DB.recordSyncKey("msg:" + docId, localId);
+                }
             }
             sendJson(ex, 200, "{\"ok\":true}");
         } catch (SQLException e) {
@@ -652,12 +780,38 @@ public class WebApp {
         ex.getResponseHeaders().add("Set-Cookie", cookie);
     }
 
-    private static Member currentUser(HttpExchange ex) throws SQLException {
+    private record SessionCtx(String cookieToken, Database.SessionInfo info, Member user) {}
+
+    private static SessionCtx currentSession(HttpExchange ex) throws SQLException {
         String token = extractCookie(ex, "pv_session");
         if (token == null) return null;
-        Integer uid = DB.getUserIdByToken(token);
-        if (uid == null) return null;
-        return DB.getMemberById(uid);
+        Database.SessionInfo info = DB.getSessionInfo(token);
+        if (info == null) return null;
+        Member user = DB.getMemberById(info.userId());
+        if (user == null) return null;
+        return new SessionCtx(token, info, user);
+    }
+
+    private static String ensureFreshIdToken(SessionCtx ctx) {
+        String current = ctx.info().fbIdToken();
+        String refresh = ctx.info().fbRefreshToken();
+        if (refresh != null && !refresh.isBlank()) {
+            try {
+                if (current == null || current.isBlank() || FirebaseSyncService.verifyIdToken(current) == null) {
+                    String[] refreshed = FirebaseSyncService.refreshIdToken(refresh);
+                    if (refreshed != null) {
+                        DB.updateSessionTokens(ctx.cookieToken(), refreshed[0], refreshed[1]);
+                        return refreshed[0];
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return current == null ? "" : current;
+    }
+
+    private static Member currentUser(HttpExchange ex) throws SQLException {
+        SessionCtx ctx = currentSession(ex);
+        return ctx == null ? null : ctx.user();
     }
 
     private static String extractCookie(HttpExchange ex, String name) {

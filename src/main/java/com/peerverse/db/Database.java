@@ -189,9 +189,16 @@ public class Database {
                 CREATE TABLE IF NOT EXISTS auth_sessions (
                     token VARCHAR(100) PRIMARY KEY,
                     user_id INT NOT NULL,
+                    fb_uid VARCHAR(140) DEFAULT '',
+                    fb_id_token TEXT,
+                    fb_refresh_token TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
                 """);
+
+            try { st.execute("ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS fb_uid VARCHAR(140) DEFAULT ''"); } catch (SQLException ignored) {}
+            try { st.execute("ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS fb_id_token TEXT"); } catch (SQLException ignored) {}
+            try { st.execute("ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS fb_refresh_token TEXT"); } catch (SQLException ignored) {}
 
             st.execute("""
                 CREATE TABLE IF NOT EXISTS sync_keys (
@@ -242,26 +249,57 @@ public class Database {
     }
 
     // --- Persistent Login Sessions ---
+    public record SessionInfo(int userId, String fbUid, String fbIdToken, String fbRefreshToken) {}
+
     public String createSessionToken(int userId) throws SQLException {
+        return createSessionToken(userId, "", "", "");
+    }
+
+    public String createSessionToken(int userId, String fbUid, String fbIdToken, String fbRefreshToken) throws SQLException {
         String token = UUID.randomUUID().toString();
-        String sql = "INSERT INTO auth_sessions (token, user_id) VALUES (?, ?)";
+        String sql = "INSERT INTO auth_sessions (token, user_id, fb_uid, fb_id_token, fb_refresh_token) VALUES (?, ?, ?, ?, ?)";
         try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, token);
             ps.setInt(2, userId);
+            ps.setString(3, safe(fbUid));
+            ps.setString(4, fbIdToken == null ? "" : fbIdToken);
+            ps.setString(5, fbRefreshToken == null ? "" : fbRefreshToken);
             ps.executeUpdate();
         }
         return token;
     }
 
-    public Integer getUserIdByToken(String token) throws SQLException {
+    public void updateSessionTokens(String token, String fbIdToken, String fbRefreshToken) throws SQLException {
+        if (token == null || token.isBlank()) return;
+        String sql = "UPDATE auth_sessions SET fb_id_token = ?, fb_refresh_token = ? WHERE token = ?";
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, fbIdToken == null ? "" : fbIdToken);
+            ps.setString(2, fbRefreshToken == null ? "" : fbRefreshToken);
+            ps.setString(3, token.trim());
+            ps.executeUpdate();
+        }
+    }
+
+    public SessionInfo getSessionInfo(String token) throws SQLException {
         if (token == null || token.isBlank()) return null;
-        String sql = "SELECT user_id FROM auth_sessions WHERE token = ?";
+        String sql = "SELECT user_id, fb_uid, fb_id_token, fb_refresh_token FROM auth_sessions WHERE token = ?";
         try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, token.trim());
             try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt("user_id") : null;
+                if (!rs.next()) return null;
+                return new SessionInfo(
+                        rs.getInt("user_id"),
+                        safe(rs.getString("fb_uid")),
+                        rs.getString("fb_id_token") == null ? "" : rs.getString("fb_id_token"),
+                        rs.getString("fb_refresh_token") == null ? "" : rs.getString("fb_refresh_token")
+                );
             }
         }
+    }
+
+    public Integer getUserIdByToken(String token) throws SQLException {
+        SessionInfo info = getSessionInfo(token);
+        return info == null ? null : info.userId();
     }
 
     public void deleteSessionToken(String token) throws SQLException {
@@ -401,6 +439,24 @@ public class Database {
     }
 
     // --- Firebase Firestore Sync Import Helpers (Idempotent via sync_keys) ---
+    public int lookupLocalId(String syncKey) throws SQLException {
+        return lookupSyncId(syncKey);
+    }
+
+    public String lookupFirebaseId(String prefix, int localId) throws SQLException {
+        if (localId <= 0) return null;
+        String sql = "SELECT sync_key FROM sync_keys WHERE sync_key LIKE ? AND local_id = ?";
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, prefix + "%");
+            ps.setInt(2, localId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                String full = rs.getString("sync_key");
+                return full != null && full.startsWith(prefix) ? full.substring(prefix.length()) : full;
+            }
+        }
+    }
+
     private int lookupSyncId(String syncKey) throws SQLException {
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement("SELECT local_id FROM sync_keys WHERE sync_key = ?")) {
@@ -411,7 +467,7 @@ public class Database {
         }
     }
 
-    private void recordSyncKey(String syncKey, int localId) throws SQLException {
+    public void recordSyncKey(String syncKey, int localId) throws SQLException {
         try (Connection conn = getConnection()) {
             try (PreparedStatement upd = conn.prepareStatement(
                     "UPDATE sync_keys SET local_id = ?, synced_at = CURRENT_TIMESTAMP WHERE sync_key = ?")) {
@@ -619,6 +675,30 @@ public class Database {
         return true;
     }
 
+    public boolean importSyncedReply(
+            String syncKey, int localDoubtId, String authorUid, String authorName, String authorRole,
+            String body, String refUrl, String refLabel, boolean isAccepted) throws SQLException {
+        if (lookupSyncId(syncKey) >= 0) return false;
+        int authorId = resolveAuthorId(authorUid, authorName, authorRole);
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                 INSERT INTO doubt_replies (doubt_id, author_id, body, reference_url, reference_label, is_accepted)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 """, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setInt(1, localDoubtId);
+            ps.setInt(2, authorId);
+            ps.setString(3, safe(body));
+            ps.setString(4, sanitizeUrl(refUrl));
+            ps.setString(5, safe(refLabel));
+            ps.setBoolean(6, isAccepted);
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                recordSyncKey(syncKey, keys.next() ? keys.getInt(1) : 1);
+            }
+        }
+        return true;
+    }
+
     public boolean importSyncedCommunityMessage(
             String syncKey, String senderUid, String senderName, String senderRole,
             String text, String refUrl) throws SQLException {
@@ -726,13 +806,13 @@ public class Database {
     }
 
     // --- Skill Requests ---
-    public void createSkillRequest(int authorId, String type, String skill, String title, String desc, String resourceUrl) throws SQLException {
+    public int createSkillRequest(int authorId, String type, String skill, String title, String desc, String resourceUrl) throws SQLException {
         String cleanType = "TEACH".equalsIgnoreCase(type) ? "TEACH" : "LEARN";
         String sql = """
             INSERT INTO skill_requests (author_id, request_type, skill, title, description, resource_url, status)
             VALUES (?, ?, ?, ?, ?, ?, 'open')
             """;
-        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setInt(1, authorId);
             ps.setString(2, cleanType);
             ps.setString(3, safe(skill));
@@ -740,6 +820,9 @@ public class Database {
             ps.setString(5, safe(desc));
             ps.setString(6, sanitizeUrl(resourceUrl));
             ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                return keys.next() ? keys.getInt(1) : -1;
+            }
         }
     }
 
@@ -796,13 +879,13 @@ public class Database {
     }
 
     // --- Video Sessions & Bookings ---
-    public void createSession(int hostId, String title, String topic, String date, String time,
-                              int maxSeats, String meetingUrl, String desc) throws SQLException {
+    public int createSession(int hostId, String title, String topic, String date, String time,
+                             int maxSeats, String meetingUrl, String desc) throws SQLException {
         String sql = """
             INSERT INTO sessions (host_id, title, topic, scheduled_date, start_time, max_seats, booked_count, meeting_url, description)
             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
             """;
-        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setInt(1, hostId);
             ps.setString(2, safe(title));
             ps.setString(3, safe(topic));
@@ -812,6 +895,9 @@ public class Database {
             ps.setString(7, sanitizeUrl(meetingUrl));
             ps.setString(8, safe(desc));
             ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                return keys.next() ? keys.getInt(1) : -1;
+            }
         }
     }
 
@@ -918,15 +1004,18 @@ public class Database {
     }
 
     // --- Doubts & Replies ---
-    public void createDoubt(int authorId, String subject, String title, String body, String refUrl) throws SQLException {
+    public int createDoubt(int authorId, String subject, String title, String body, String refUrl) throws SQLException {
         String sql = "INSERT INTO doubts (author_id, subject, title, body, reference_url, status) VALUES (?, ?, ?, ?, ?, 'open')";
-        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setInt(1, authorId);
             ps.setString(2, safe(subject));
             ps.setString(3, safe(title));
             ps.setString(4, safe(body));
             ps.setString(5, sanitizeUrl(refUrl));
             ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                return keys.next() ? keys.getInt(1) : -1;
+            }
         }
     }
 
@@ -989,15 +1078,18 @@ public class Database {
         return "[" + String.join(",", rows) + "]";
     }
 
-    public void addReply(int doubtId, int authorId, String body, String refUrl, String refLabel) throws SQLException {
+    public int addReply(int doubtId, int authorId, String body, String refUrl, String refLabel) throws SQLException {
         String sql = "INSERT INTO doubt_replies (doubt_id, author_id, body, reference_url, reference_label) VALUES (?, ?, ?, ?, ?)";
-        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setInt(1, doubtId);
             ps.setInt(2, authorId);
             ps.setString(3, safe(body));
             ps.setString(4, sanitizeUrl(refUrl));
             ps.setString(5, safe(refLabel));
             ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                return keys.next() ? keys.getInt(1) : -1;
+            }
         }
     }
 
@@ -1023,13 +1115,16 @@ public class Database {
     }
 
     // --- All-Members Community Chat ---
-    public void addCommunityMessage(int senderId, String text, String refUrl) throws SQLException {
+    public int addCommunityMessage(int senderId, String text, String refUrl) throws SQLException {
         String sql = "INSERT INTO community_messages (sender_id, text, reference_url) VALUES (?, ?, ?)";
-        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setInt(1, senderId);
             ps.setString(2, safe(text));
             ps.setString(3, sanitizeUrl(refUrl));
             ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                return keys.next() ? keys.getInt(1) : -1;
+            }
         }
     }
 
@@ -1240,6 +1335,25 @@ public class Database {
              PreparedStatement ps = conn.prepareStatement("DELETE FROM webrtc_signals WHERE session_id = ?")) {
             ps.setInt(1, sessionId);
             ps.executeUpdate();
+        }
+    }
+
+    public String getStatsJson() throws SQLException {
+        int members = countQuery("SELECT COUNT(*) FROM users WHERE role <> 'admin'");
+        int requests = countQuery("SELECT COUNT(*) FROM skill_requests");
+        int doubts = countQuery("SELECT COUNT(*) FROM doubts");
+        int sessions = countQuery("SELECT COUNT(*) FROM sessions");
+        return "{\"members\":" + members
+                + ",\"requests\":" + requests
+                + ",\"doubts\":" + doubts
+                + ",\"sessions\":" + sessions + "}";
+    }
+
+    private int countQuery(String sql) throws SQLException {
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            return rs.next() ? rs.getInt(1) : 0;
         }
     }
 
